@@ -1,0 +1,85 @@
+{
+  "wiki": {
+    "pages": 110,
+    "topics": 22,
+    "duplicates": 16,
+    "conflict_lines": 46,
+    "calls": 133,
+    "input_tokens": 213560,
+    "output_tokens": 65614,
+    "llm_seconds": 503.4,
+    "cost_usd": 0.00476,
+    "usage_missing_pages": 0,
+    "model_strong": "upstage/solar-mini-4-5",
+    "model_fast": "upstage/solar-mini-4-5",
+    "price": {
+      "strong": [
+        0.01,
+        0.04
+      ],
+      "fast": [
+        0.01,
+        0.04
+      ]
+    }
+  },
+  "graph": {
+    "nodes": 1208,
+    "edges": 3999,
+    "pages": 110,
+    "llm_index": true,
+    "node_types": {
+      "Symbol": 266,
+      "Feature": 253,
+      "Option": 158,
+      "Value": 131,
+      "Page": 110,
+      "Method": 84,
+      "Mode": 59,
+      "Library": 53,
+      "Component": 43,
+      "Event": 29,
+      "Section": 11,
+      "Object": 11
+    },
+    "relations": {
+      "MENTIONED_IN": 1247,
+      "RELATED": 532,
+      "MENTIONS": 434,
+      "REQUIRES": 400,
+      "LINKS_TO": 347,
+      "MEMBER_OF": 256,
+      "DEFAULT_IS": 173,
+      "PART_OF": 137,
+      "IN_SECTION": 110,
+      "CONFIGURED_BY": 102,
+      "NEXT": 95,
+      "ALTERNATIVE_TO": 83,
+      "REPLACED_BY": 34,
+      "IGNORES": 25,
+      "INCOMPATIBLE_WITH": 24
+    },
+    "layers": {
+      "deterministic": 1242,
+      "derived": 1779,
+      "llm": 978
+    },
+    "calls": 113,
+    "input_tokens": 147283,
+    "output_tokens": 62961,
+    "llm_seconds": 253.0,
+    "cost_usd": 0.003991,
+    "usage_missing_pages": 0,
+    "model_strong": "upstage/solar-mini-4-5",
+    "price": {
+      "strong": [
+        0.01,
+        0.04
+      ],
+      "fast": [
+        0.01,
+        0.04
+      ]
+    }
+  }
+}

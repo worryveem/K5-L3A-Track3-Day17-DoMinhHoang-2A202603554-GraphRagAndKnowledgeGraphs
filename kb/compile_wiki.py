@@ -67,16 +67,21 @@ its source slug(s) in square brackets, e.g. [graph-nexus-features-pdf-export].
 Structure:
 # <Topic title>
 <2-3 sentence overview>
-## Key facts
-- ...
-## How to
-- <short procedural notes, if the facts support any>
 ## Conflicts and caveats
 - Compare facts from DIFFERENT pages. If two sources disagree (e.g. one says "no dependency", another
   says a library is required), write "CONFLICT: <claim A> [slug-a] vs <claim B> [slug-b]".
 - Write "None found." if nothing disagrees.
+  Put this section FIRST so contradictory evidence cannot be lost to the output limit.
+  Every contradiction bullet MUST start with the literal label CONFLICT: and cite BOTH sources.
+  Do not select an "operational reality", explain away a contradiction, or declare one source correct.
+  Distinguish contradictions about the SAME component from differences between separate components.
+## Key facts
+- <concise bullets, prioritize exact APIs, defaults, requirements and limitations>
+## How to
+- <short procedural notes, if the facts support any>
 ## Related topics
-- <topic ids>"""
+- <topic ids>
+Never invent a reconciliation that is not stated in the supplied facts. Preserve both sides."""
 
 NOTES_FILE = config.OUT / "page_notes.json"
 
@@ -86,18 +91,44 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    prompt = (f"Title: {page['title']}\nSlug: {page['slug']}\nSection: {page.get('section', '')}\n"
+              f"Topics: {json.dumps(TOPICS)}\n\nMarkdown:\n{page['markdown'][:6000]}")
+    value = llm.parse_json(llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1400))
+    if not isinstance(value, dict):
+        retry = prompt + "\n\nReturn strictly valid JSON: no trailing commas, no punctuation outside strings."
+        value = llm.parse_json(llm.chat(retry, system=NOTES_SYSTEM, tier="fast", max_tokens=1400), default={})
+    if not isinstance(value, dict):
+        value = {}
+    raw_topics, raw_facts = value.get("topics", []), value.get("facts", [])
+    topics = list(dict.fromkeys(t for t in raw_topics if isinstance(t, str) and t in TOPICS)) \
+        if isinstance(raw_topics, list) else []
+    if not topics:
+        topics = ["examples" if page.get("section") == "examples" else "getting-started"]
+    facts = [f.strip() for f in raw_facts if isinstance(f, str) and f.strip()] \
+        if isinstance(raw_facts, list) else []
+    summary = value.get("summary", "")
+    return {"summary": summary.strip() if isinstance(summary, str) else "",
+            "topics": topics[:3], "facts": list(dict.fromkeys(facts))[:10]}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
-    cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
-    todo = [p for p in pages if p["slug"] not in cached]
+    cached = json.loads(NOTES_FILE.read_text(encoding="utf-8")) if NOTES_FILE.exists() else {}
+    todo = [p for p in pages if p["slug"] not in cached
+            or not (cached[p["slug"]].get("summary") or cached[p["slug"]].get("facts"))]
     if todo:
+        usage_file = config.OUT / "page_notes_usage.json"
+        saved_usage = json.loads(usage_file.read_text(encoding="utf-8")) if usage_file.exists() else {}
+
+        def notes_with_usage(page):
+            notes = page_notes(page)
+            return notes, llm.usage_record()
+
         print(f"  enriching {len(todo)} pages with {config.WORKERS} workers ...")
-        for page, notes in zip(todo, llm.pmap(page_notes, todo)):
+        for page, (notes, record) in zip(todo, llm.imap(notes_with_usage, todo)):
             cached[page["slug"]] = notes
-        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False))
+            saved_usage[page["slug"]] = record
+            NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False), encoding="utf-8")
+            usage_file.write_text(json.dumps(saved_usage, indent=1), encoding="utf-8")
     return {p["slug"]: cached[p["slug"]] for p in pages}
 
 
@@ -115,8 +146,24 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    if not 0 <= threshold <= 1:
+        raise ValueError("threshold must be between 0 and 1")
+    ordered = sorted(pages, key=lambda p: p["slug"])
+    fingerprints = {p["slug"]: shingles(p["markdown"]) for p in ordered}
+    duplicates = {}
+    for i, original in enumerate(ordered):
+        a = original["slug"]
+        if a in duplicates:
+            continue
+        for candidate in ordered[i + 1:]:
+            b = candidate["slug"]
+            if b in duplicates or original.get("section") == candidate.get("section"):
+                continue
+            left, right = fingerprints[a], fingerprints[b]
+            union = left | right
+            if union and len(left & right) / len(union) >= threshold:
+                duplicates[b] = a
+    return duplicates
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,14 +174,22 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    def format_facts(facts):
+        return "\n".join(f"[{slug}] {fact}" for slug, fact in facts) or "(none)"
+
+    prompt = (f"Topic: {topic}\nScope: {TOPICS[topic]}\n\n"
+              f"Member facts:\n{format_facts(member_facts)}\n\n"
+              f"Related facts from other sources:\n{format_facts(related_facts)}\n\n"
+              "Near-duplicate pages (do not count as independent corroboration):\n"
+              + ("\n".join(f"[{dup}] duplicates [{original}]" for dup, original in duplicates) or "(none)"))
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=2400).strip()
 
 
 def build(limit: int | None = None) -> dict:
     pages = load_pages()[:limit] if limit else load_pages()
     llm.reset_usage()
     notes = enrich(pages)
+    llm.reset_usage()  # note costs below come from the original per-page usage records
     dup = find_near_duplicates(pages)
     print(f"  {len(dup)} near-duplicate pages (e.g. {next(iter(dup.items()), None)})")
 
@@ -159,23 +214,27 @@ def build(limit: int | None = None) -> dict:
 
     for old in config.WIKI_DIR.glob("*.md"):
         old.unlink()
-    lint = []
     for (topic, *_), text in zip(jobs, articles):
         (config.WIKI_DIR / f"{topic}.md").write_text(text + "\n", encoding="utf-8")
-        lint += [f"- **{topic}**: {line.lstrip('- ').strip()}" for line in text.splitlines()
-                 if "CONFLICT" in line.upper() and line.lstrip().startswith("-")]
+    lint = lint_wiki()
     index = ["# Graph Nexus wiki — index", "", "## Topics", ""]
     index += [f"- [{t}]({t}.md) — {TOPICS[t]} ({len(by_topic[t])} pages)" for t in sorted(by_topic)]
     index += ["", "## Pages", ""]
     index += [f"- {s}: {n['summary']} (topics: {', '.join(n['topics'])})"
               + (f" — duplicate of {dup[s]}" if s in dup else "") for s, n in sorted(notes.items())]
     (config.WIKI_DIR / "index.md").write_text("\n".join(index) + "\n", encoding="utf-8")
-    (config.WIKI_DIR / "_lint.md").write_text("# Lint: conflicts found while compiling\n\n"
-                                              + ("\n".join(lint) or "None found.") + "\n", encoding="utf-8")
     u = llm.reset_usage()
     stats = {"pages": len(pages), "topics": len(jobs), "duplicates": len(dup), "conflict_lines": len(lint),
              "calls": u.calls, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
-             "llm_seconds": round(u.seconds, 1), "cost_usd": round(u.cost_usd(), 4)}
+             "llm_seconds": u.seconds, "cost_usd": u.cost_usd()}
+    note_usage = llm.index_usage(config.OUT / "page_notes_usage.json", [p["slug"] for p in pages])
+    for key in ("calls", "input_tokens", "output_tokens", "llm_seconds", "cost_usd"):
+        stats[key] += note_usage[key]
+    stats.update({"usage_missing_pages": note_usage["usage_missing_pages"],
+                  "model_strong": config.MODEL_STRONG, "model_fast": config.MODEL_FAST,
+                  "price": config.PRICE})
+    stats["llm_seconds"], stats["cost_usd"] = round(stats["llm_seconds"], 1), round(stats["cost_usd"], 6)
+    _wiki_retriever.cache_clear()
     if limit:
         print(f"  WARNING: data/wiki now covers only {len(pages)} pages (smoke test, cost not recorded). "
               "Run `python -m kb.compile_wiki` without --limit before the benchmark.")
@@ -184,11 +243,25 @@ def build(limit: int | None = None) -> dict:
     return stats
 
 
+def lint_wiki() -> list[str]:
+    """Collect explicit conflict labels, not phrases like 'no conflicting facts'."""
+    conflicts = []
+    for path in sorted(config.WIKI_DIR.glob("*.md")):
+        if path.name.startswith("_") or path.name == "index.md":
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if re.search(r"\bCONFLICT\s*:", line, flags=re.I) and line.lstrip().startswith(("-", "*")):
+                conflicts.append(f"- **{path.stem}**: {line.lstrip('-* ').strip()}")
+    (config.WIKI_DIR / "_lint.md").write_text("# Lint: conflicts found while compiling\n\n"
+                                              + ("\n".join(conflicts) or "None found.") + "\n", encoding="utf-8")
+    return conflicts
+
+
 def _save_index_cost(name: str, stats: dict) -> None:
     path = config.OUT / "index_costs.json"
-    data = json.loads(path.read_text()) if path.exists() else {}
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     data[name] = stats
-    path.write_text(json.dumps(data, indent=2))
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 # --------------------------------------------------------------------- 4. ask
@@ -219,7 +292,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, help="only the first N pages (smoke test)")
     ap.add_argument("--ask", help="answer a question from the compiled wiki")
+    ap.add_argument("--lint", action="store_true", help="rebuild the conflict list without any LLM calls")
     args = ap.parse_args()
+    if args.lint:
+        print(f"{len(lint_wiki())} explicit conflict lines")
+        sys.exit()
     if args.ask:
         out = answer(args.ask)
         print(out["answer"], "\n\nwiki:", ", ".join(out["wiki_pages"]))

@@ -63,8 +63,19 @@ class BM25:
                                          / (tf(q,D) + k1 * (1 - b + b * |D| / avgdl))
         Tokens missing from the vocabulary contribute 0.
         """
-        # Part 2 — TODO: implement the BM25 formula above
-        raise NotImplementedError("TODO(Part 2): implement the BM25 formula above")
+        out = [0.0] * len(self.docs)
+        if not self.avgdl:
+            return out
+        for term in set(query):
+            idf = self.idf.get(term, 0.0)
+            if not idf:
+                continue
+            for i, counts in enumerate(self.tf):
+                frequency = counts.get(term, 0)
+                if frequency:
+                    norm = self.k1 * (1 - self.b + self.b * self.len[i] / self.avgdl)
+                    out[i] += idf * frequency * (self.k1 + 1) / (frequency + norm)
+        return out
 
     def top(self, query: list[str], k: int) -> list[tuple[int, float]]:
         s = self.scores(query)
@@ -77,8 +88,16 @@ def rrf(rankings: list[list[int]], k: int = 60) -> list[tuple[int, float]]:
 
     Returns [(id, fused_score)] sorted by score, highest first. Rank starts at 1.
     """
-    # Part 2 — TODO: sum 1/(k+rank) over the lists
-    raise NotImplementedError("TODO(Part 2): sum 1/(k+rank) over the lists")
+    if k < 0:
+        raise ValueError("k must be nonnegative")
+    fused = {}
+    for ranking in rankings:
+        seen = set()
+        for rank, doc in enumerate(ranking, 1):
+            if doc not in seen:
+                fused[doc] = fused.get(doc, 0.0) + 1 / (k + rank)
+                seen.add(doc)
+    return sorted(fused.items(), key=lambda item: (-item[1], item[0]))
 
 
 # ------------------------------------------------------------------ embeddings (optional)

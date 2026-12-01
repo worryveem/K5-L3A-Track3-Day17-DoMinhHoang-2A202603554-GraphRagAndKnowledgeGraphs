@@ -31,6 +31,13 @@ _lock = threading.Lock()
 _cache: dict[str, dict] | None = None
 
 
+class ProviderError(RuntimeError):
+    """Sanitized provider failure: response bodies can contain account identifiers."""
+    def __init__(self, status_code: int, daily_limit: bool = False):
+        self.status_code, self.daily_limit = status_code, daily_limit
+        super().__init__(f"Provider HTTP {status_code}" + (" (daily request quota exhausted)" if daily_limit else ""))
+
+
 @dataclass
 class Usage:
     """Running token/latency totals. Reset per question by the benchmark.
@@ -68,6 +75,22 @@ def reset_usage() -> Usage:
     old = usage()
     _local.usage = Usage()
     return old
+
+
+def usage_record() -> dict:
+    """Serializable cost of the current worker, including replayed cache usage."""
+    u = usage()
+    return {"calls": u.calls, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
+            "llm_seconds": u.seconds, "cost_usd": u.cost_usd()}
+
+
+def index_usage(path, slugs: list[str]) -> dict:
+    """Sum original per-page work, even when an index resumes from a smoke test."""
+    saved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    fields = ("calls", "input_tokens", "output_tokens", "llm_seconds", "cost_usd")
+    totals = {key: sum(saved.get(slug, {}).get(key, 0) for slug in slugs) for key in fields}
+    totals["usage_missing_pages"] = sum(slug not in saved for slug in slugs)
+    return totals
 
 
 def _merge(into: Usage, other: Usage) -> None:
@@ -115,14 +138,18 @@ def approx_tokens(text: str) -> int:
 def _load_cache() -> dict[str, dict]:
     global _cache
     if _cache is None:
-        _cache = {}
-        if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
-                try:
-                    row = json.loads(line)
-                    _cache[row["key"]] = row
-                except (json.JSONDecodeError, KeyError):
-                    continue
+        with _lock:
+            if _cache is None:
+                loaded = {}
+                if _CACHE_FILE.exists():
+                    for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
+                        try:
+                            row = json.loads(line)
+                            loaded[row["key"]] = row
+                        except (json.JSONDecodeError, KeyError):
+                            continue
+                # Publish only after the entire file is loaded, never a partial dictionary.
+                _cache = loaded
     return _cache
 
 
@@ -168,14 +195,21 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
     return text, resp["usage"]["inputTokens"], resp["usage"]["outputTokens"]
 
 
-def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
-    from openai import OpenAI
+def _openai(model: str, system: str, prompt: str, max_tokens: int, response_format=None) -> tuple[str, int, int]:
+    from openai import APIStatusError, OpenAI
 
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
-    resp = client.chat.completions.create(
-        # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None, timeout=120, max_retries=0)
+    token_limit = {"max_tokens": max_tokens} if "openrouter.ai" in (os.getenv("OPENAI_BASE_URL") or "") \
+        else {"max_completion_tokens": max_tokens}
+    try:
+        resp = client.chat.completions.create(
+            model=model, **token_limit,
+            **({"response_format": response_format} if response_format is not None else {}),
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+    except APIStatusError as exc:
+        body = str(getattr(exc, "body", "")).lower()
+        daily = exc.status_code == 429 and any(x in body for x in ("per-day", "per day", "daily"))
+        raise ProviderError(exc.status_code, daily_limit=daily) from None
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
@@ -208,7 +242,7 @@ def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
             input=full, capture_output=True, text=True, timeout=600, cwd=tempfile.gettempdir())
         if out.returncode != 0:
             raise RuntimeError(f"codex exec failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()[-400:]}")
-        text = open(last.name).read().strip()
+        text = open(last.name, encoding="utf-8").read().strip()
     return text, approx_tokens(full), approx_tokens(text)
 
 
@@ -227,11 +261,14 @@ _PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "openai": _openai,
 
 # ---------------------------------------------------------------------------- API
 def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = "strong",
-         max_tokens: int = 1024, use_cache: bool = True) -> str:
+         max_tokens: int = 1024, use_cache: bool = True, response_format=None) -> str:
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
+    cache_model = f"{provider}:{model}"
+    if response_format is not None:
+        cache_model += ":" + json.dumps(response_format, sort_keys=True)
+    key = _cache_key(cache_model, system, prompt, max_tokens)
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
@@ -250,13 +287,18 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     t0 = time.time()
     for attempt in range(4):
         try:
-            text, tin, tout = fn(model, system, prompt, max_tokens)
+            if provider == "openai" and response_format is not None:
+                text, tin, tout = fn(model, system, prompt, max_tokens, response_format=response_format)
+            else:
+                text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            status = getattr(exc, "status_code", getattr(exc, "code", None))
+            if attempt == 3 or provider == "stub" or status in {400, 401, 402, 403, 404, 422} \
+                    or getattr(exc, "daily_limit", False):
                 raise
             wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            print(f"  [llm] {type(exc).__name__} (status={status}) -> retry in {wait}s")
             time.sleep(wait)
     sec = time.time() - t0
     u.seconds += sec
@@ -269,7 +311,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 
@@ -277,15 +319,11 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
 def parse_json(text: str, default=None):
     """Extract the first JSON object/array from an LLM reply (models love prose and fences)."""
     text = re.sub(r"```(?:json)?", "", text)
-    starts = [i for i in (text.find("["), text.find("{")) if i != -1]
-    if not starts:
-        return default
-    start = min(starts)
-    closer = "]" if text[start] == "[" else "}"
-    end = text.rfind(closer)
-    if end > start:
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"[\[{]", text):
         try:
-            return json.loads(text[start:end + 1])
+            value, _ = decoder.raw_decode(text, match.start())
+            return value
         except json.JSONDecodeError:
-            pass
+            continue
     return default

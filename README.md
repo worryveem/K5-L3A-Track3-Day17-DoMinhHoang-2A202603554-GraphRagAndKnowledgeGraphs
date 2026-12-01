@@ -122,6 +122,39 @@ Provider (`LLM_PROVIDER` trong `.env`):
 
 Hai tầng model: `MODEL_STRONG` (trả lời, trích triple, biên dịch wiki, chấm điểm) và `MODEL_FAST` (judge retrieval, ghi chú trang). **Mọi lệnh gọi LLM được cache** trong `out/cache/llm_cache.jsonl`: chạy lại miễn phí, cache hit vẫn báo latency gốc. `WORKERS` điều khiển số lời gọi song song.
 
+### Dùng OpenRouter trên Windows
+
+Khi chưa có `.env`, sao chép cấu hình mẫu:
+
+```powershell
+Copy-Item .env.openrouter.example .env
+```
+
+Điền khóa OpenRouter trực tiếp vào `OPENAI_API_KEY` trong `.env`. Cấu hình dùng
+`LLM_PROVIDER=openai`, `OPENAI_BASE_URL=https://openrouter.ai/api/v1`,
+`MODEL_STRONG=upstage/solar-mini-4-5` và `MODEL_FAST=upstage/solar-mini-4-5`.
+Hai vai trò dùng chung một model giá thấp; có thể chọn hai model khác nhau khi có đủ credit.
+Có thể đổi model và giá token trong `.env`; giữ cùng cấu hình cho cả lần benchmark.
+Endpoint tương thích OpenAI theo [OpenRouter Quickstart](https://openrouter.ai/docs/quickstart).
+Giá niêm yết trong mẫu được kiểm tra ngày 2026-12-01:
+[Solar Mini 4.5](https://openrouter.ai/upstage/solar-mini-4-5) $0.01/$0.04 trên một triệu token vào/ra.
+Cột chi phí là ước tính theo giá niêm yết, chưa tính chiết khấu prompt cache của provider hoặc phí mua credit.
+
+```powershell
+python -X utf8 -m tools.run_lab --offline  # pytest + thống kê corpus, recall, hub cut-off; không gọi API
+python -X utf8 -m tools.run_lab            # thêm wiki, graph LLM và đủ 6 hệ thống × 25 câu
+```
+
+Lệnh đầy đủ dừng khi kiểm tra môi trường thất bại. Kết quả lỗi trong benchmark được thử lại khi chạy tiếp;
+lịch sử vẫn được giữ, bản ghi mới nhất được dùng cho báo cáo.
+Khi đã có index đủ 110 trang, quy trình bỏ qua bước smoke test để giữ index đầy đủ khi chạy lại.
+Sau khi thay code hoặc index, dùng `python -m kb.benchmark --systems wiki --force`
+(thay danh sách hệ thống theo phần đã đổi) để cập nhật kết quả thay vì dùng lại các cặp đã chạy.
+`out/experiments.md` và `out/experiment_results.json` chứa số đo offline;
+khi đã có benchmark, chúng có thêm khoảng tin cậy bootstrap và điểm hòa vốn.
+`out/triple_validation.json` ghi số triple bị loại theo nguyên nhân, còn các tệp `*_usage.json`
+giữ chi phí từng trang để tính đúng cả khi index được chạy tiếp từ `--limit`.
+
 ### 0.1 Đọc repo trước (trả lời trong báo cáo)
 
 1. `kb/llm.py`: vì sao benchmark công bằng giữa các hệ thống? Token của các thread song song được cộng vào đâu?
